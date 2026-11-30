@@ -1,0 +1,173 @@
+# Open NAM Player
+
+A player for [Neural Amp Modeler](https://www.neuralampmodeler.com/) captures of amps, pedals
+and whole rigs, with a cabinet IR loader, in VST3 and CLAP formats (plus Audio Unit on macOS),
+written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and egui.
+
+<img src="docs/screenshots/plugin.png" alt="Open NAM Player with a bass amp capture and a cabinet IR loaded: the model's name, gear and author, the IR's details with the Cab switch, the tone curve drawn over the cabinet's response, input and output level meters, and the Input, Gate, Bass, Middle, Treble and Output knobs beside the Normalize switch" width="720">
+
+- Load any **.nam** file with **Load model…**, and step through the other captures in its folder
+  with **◀** and **▶**. WaveNet (including the 0.7 format with its bottleneck, per-layer kernel
+  sizes, gating, FiLM and convolutional head), LSTM and Linear models are supported, and
+  slimmable files play their largest size. The editor shows the gear, the author and the
+  architecture from the file.
+- **Plays the model at the rate it was trained at.** In a session at another rate, the plugin
+  converts to the model's rate and back, adding under a millisecond of latency, which it reports
+  to the host. At the model's own rate there's no latency at all.
+- **Normalize** brings every capture to the same loudness, from the loudness its file records,
+  so switching models doesn't jump in volume.
+- **Input** drives the model harder or softer, **Gate** silences the guitar's hiss and hum
+  before the model amplifies it, and **Bass**, **Middle** and **Treble** (±12 dB) shape the sound
+  after it.
+- **Load IR…** adds a speaker cabinet: any mono or stereo WAV, resampled to your session's rate,
+  normalized and convolved with zero latency. **Cab** turns it off for captures that already
+  include one. A stereo IR turns a mono guitar into stereo.
+- Level meters for the model's input and the output, and the tone curve drawn over the
+  cabinet's response.
+- The session saves both files' paths and loads them again when it opens. With no model loaded,
+  the sound goes through the tone controls and the cabinet unchanged.
+- Drag the corner to resize the window. Drag a knob up or down to turn it, hold Shift for fine
+  steps, and double-click to reset it.
+
+## How it works
+
+`src/nam/` reads the .nam file's JSON and builds the network it describes, following
+[NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore) layer by layer so
+the same file sounds the same, and runs it one sample at a time. `src/resample.rs` bridges the
+session's rate to the model's. `src/loader.rs` reads, builds and prewarms models and IRs on a
+background thread and hands them to the audio thread without locks, crossfading from the
+previous one, so the audio thread never allocates, frees or waits.
+
+Decisions behind the design, and the alternatives that were turned down, are recorded in
+[`docs/adr/`](docs/adr). Check there before changing how something works. An ADR marked
+`proposed` isn't built on `main` yet.
+
+## Building
+
+```sh
+cargo xtask bundle nam_player --release
+```
+
+This writes `target/bundled/NAMPlayer.vst3` and `NAMPlayer.clap`. On Windows, copy them to
+`C:\Program Files\Common Files\VST3` and `C:\Program Files\Common Files\CLAP`, or use the
+installer below.
+
+Every push to `main` and every pull request is built for Windows, Linux and macOS (universal:
+Apple Silicon and Intel) by `.github/workflows/build.yml`. The bundles are attached to each run
+as artifacts. A pull request that only changes the website or documentation (`site/`, `docs/`,
+`.claude/`, `.github/workflows/pages.yml` or any `.md` file) skips the build steps, so its
+required checks pass at once.
+
+The macOS build also has `NAMPlayer.component`, an Audio Unit for Logic, GarageBand and other
+hosts that only load Audio Units. It's the CLAP wrapped with
+[clap-wrapper](https://github.com/free-audio/clap-wrapper), with the CLAP inside it, so it works
+on its own. To build it on a Mac, run `./au/build.sh` after
+`cargo xtask bundle-universal nam_player --release`. CI checks it with Apple's `auval`.
+
+The macOS builds aren't signed, so macOS blocks them at first. After copying them to
+`~/Library/Audio/Plug-Ins/VST3`, `~/Library/Audio/Plug-Ins/CLAP` and
+`~/Library/Audio/Plug-Ins/Components`, clear the quarantine flag with
+`xattr -dr com.apple.quarantine` on each bundle.
+
+There's also a standalone app:
+
+```sh
+cargo run --release --bin nam-player-standalone -- --input-device ""
+```
+
+An empty `--input-device` lists the available inputs. Pass one of the names to play through it.
+If WASAPI complains about the buffer size, pass `--sample-rate` and `--period-size` to match the
+interface, such as `--sample-rate 48000 --period-size 256`.
+
+On Linux, the file dialog uses the XDG desktop portal, which GNOME, KDE and most other desktops
+provide.
+
+### Installing on Windows with the wizard
+
+Download `open-nam-player-<version>-windows-setup.exe` from the
+[latest release](https://github.com/hamelatoire-plugins/open-nam-player/releases/latest) and run
+it. It asks for administrator rights, then has a checkbox for each format: VST3 goes to
+`C:\Program Files\Common Files\VST3` and CLAP to `C:\Program Files\Common Files\CLAP`. Run it
+again to update. The installer isn't signed, so SmartScreen may warn about it. Choose
+"More info", then "Run anyway".
+
+To build the installer yourself, install [Inno Setup](https://jrsoftware.org/isinfo.php) 6,
+bundle the plugin, then run `installer/windows/build.ps1`:
+
+```powershell
+cargo xtask bundle nam_player --release
+./installer/windows/build.ps1
+```
+
+It writes the installer to `target/installer/`.
+
+## Tests
+
+```sh
+cargo test --lib
+```
+
+The tests check the layers against hand-computed outputs, reading weights in NAM's order and
+refusing a file whose weight count doesn't match, activations, versions, metadata and slimmable
+files, the rate bridge's delay and anti-aliasing at several rate pairs, the tone controls and
+the gate, the cabinet's convolution, the hand-over of engines between threads, and that
+processing never allocates.
+
+To check a real capture (not in the repository), point `NAM_TEST_MODEL` at it:
+
+```sh
+NAM_TEST_MODEL=path/to/model.nam cargo test --release --test real_model -- --ignored --nocapture
+```
+
+It reports the CPU use, checks that a reset replays the output exactly and that a slimmable
+file's sizes agree, and with `NAM_TEST_INPUT` (a mono WAV) and `NAM_TEST_REFERENCE` (that WAV
+rendered by NeuralAmpModelerCore's `render` tool), that the output matches NAM Core's.
+
+## Releases
+
+To publish a [release](https://github.com/hamelatoire-plugins/open-nam-player/releases), add a
+label to the pull request before merging it:
+
+| Label           | Example         |
+| --------------- | --------------- |
+| `release:patch` | 0.1.4 → 0.1.5   |
+| `release:minor` | 0.1.4 → 0.2.0   |
+| `release:major` | 0.1.4 → 1.0.0   |
+
+A merge without one of these labels publishes nothing. The release has the VST3 and CLAP
+bundles for Windows, Linux and macOS attached, the Audio Unit in the macOS zip, and the Windows
+installer. To publish a specific version, push a tag such as `v0.2.0`. See
+[ADR 0010](docs/adr/0010-release-label-on-the-pull-request.md).
+
+After a release, run `/update-website` in Claude Code. The skill in
+`.claude/skills/update-website/` compares the site in `site/` with what the release contains,
+then opens a pull request for whatever is out of date.
+
+## Credits
+
+Neural Amp Modeler and the .nam format are by Steven Atkinson. The network code in `src/nam/`
+follows [NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore), which is
+MIT-licensed:
+
+> Copyright (c) 2023 Steven Atkinson
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+> and associated documentation files (the "Software"), to deal in the Software without
+> restriction, including without limitation the rights to use, copy, modify, merge, publish,
+> distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+> Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or
+> substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+> BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+> NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+> DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Open NAM Player isn't affiliated with or endorsed by the Neural Amp Modeler project.
+
+## Licence
+
+GPL-3.0-or-later; see `COPYING`.

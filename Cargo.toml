@@ -1,0 +1,47 @@
+[workspace]
+members = ["xtask"]
+
+[package]
+name = "nam_player"
+version = "0.1.0"
+edition = "2021"
+authors = ["hamelatoire"]
+license = "GPL-3.0-or-later"
+description = "Plays Neural Amp Modeler (.nam) amp and pedal captures, with a cabinet IR loader (VST3 and CLAP)"
+
+[lib]
+# `lib` is needed for the standalone binary and for the tests.
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "nam-player-standalone"
+path = "src/main.rs"
+
+[dependencies]
+nice-plug = { git = "https://codeberg.org/RustAudio/nice-plug.git", rev = "93940e8d43c13c909510db089235f3045b02b6a4", features = ["assert_process_allocs", "standalone", "unsafe_standalone_dpi_fix"] }
+nice-plug-egui = { git = "https://codeberg.org/RustAudio/nice-plug.git", rev = "93940e8d43c13c909510db089235f3045b02b6a4" }
+# nice-plug-egui no longer re-exports egui; keep this on the version it uses.
+egui = { version = "0.37", default-features = false, features = ["monochrome_emoji_fonts"] }
+
+# Reads .nam model files, which are JSON (MIT/Apache-2.0).
+serde_json = "1"
+# The FFTs of the cabinet IR's partitioned convolution (MIT/Apache-2.0).
+realfft = "3"
+# Reads the cabinet IR WAV files (Apache-2.0).
+hound = "3"
+# The file dialog that picks a model or an IR (MIT). On Linux it uses the XDG desktop portal.
+# Its Wayland feature only parents dialogs to Wayland windows, and plugin windows are X11, so
+# it's off: it would need libwayland-dev to build.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[dev-dependencies]
+# The allocator nice-plug's `assert_process_allocs` installs, so tests can make the same check.
+nice-assert-no-alloc = "1.0"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[profile.test]
+# The model tests run whole networks over seconds of audio.
+opt-level = 3
