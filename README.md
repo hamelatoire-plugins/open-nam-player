@@ -33,7 +33,7 @@ written in Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug) and e
 
 `src/nam/` reads the .nam file's JSON and builds the network it describes, following
 [NeuralAmpModelerCore](https://github.com/sdatkinson/NeuralAmpModelerCore) layer by layer so
-the same file sounds the same, and runs it one sample at a time. `src/resample.rs` bridges the
+the same file sounds the same, and runs it in blocks of 64 samples with no added latency. `src/resample.rs` bridges the
 session's rate to the model's. `src/loader.rs` reads, builds and prewarms models and IRs on a
 background thread and hands them to the audio thread without locks, crossfading from the
 previous one, so the audio thread never allocates, frees or waits.

@@ -4,7 +4,7 @@
 //! head rechannel, FiLM and the post-stack head), one frame at a time (ADR 0003).
 
 use super::activations::Activation;
-use super::layers::{Conv1D, Dense, Film, Weights};
+use super::layers::{padded, Conv1D, Dense, Film, Weights, BLOCK};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,8 +219,12 @@ struct Layer {
     secondary: Activation,
     gating: Gating,
     bottleneck: usize,
-    // Scratch, sized once.
+    channels: usize,
+    z_size: usize,
+    head_size: usize,
+    // Scratch, a block of each, sized once.
     conv_in: Vec<f32>,
+    pre: Vec<f32>,
     z: Vec<f32>,
     mix: Vec<f32>,
     cond: Vec<f32>,
@@ -253,97 +257,120 @@ impl Layer {
             secondary: c.secondary[i].clone(),
             gating: c.gating[i],
             bottleneck: c.bottleneck,
-            conv_in: vec![0.0; c.channels],
-            z: vec![0.0; z],
-            mix: vec![0.0; z],
-            cond: vec![0.0; c.condition_size],
-            out1x1: vec![0.0; c.channels],
-            head: vec![0.0; c.head_output()],
+            channels: c.channels,
+            z_size: z,
+            head_size: c.head_output(),
+            conv_in: vec![0.0; c.channels * BLOCK],
+            pre: vec![0.0; BLOCK],
+            z: vec![0.0; z * BLOCK],
+            mix: vec![0.0; z * BLOCK],
+            cond: vec![0.0; c.condition_size * BLOCK],
+            out1x1: vec![0.0; c.channels * BLOCK],
+            head: vec![0.0; c.head_output() * BLOCK],
         })
     }
 
-    /// One frame: reads `input` (channels), writes the residual output to `next` and adds this
-    /// layer's contribution to `head`.
+    /// `n` frames (padded, see [`padded`]), of which `advance` are real: reads `input`
+    /// (channels), writes the residual output to `next` and adds this layer's contribution to
+    /// `head`. Every buffer holds a block per channel, as in `layers`.
     #[inline]
-    fn process(&mut self, input: &[f32], condition: &[f32], next: &mut [f32], head: &mut [f32]) {
+    fn process(&mut self, input: &[f32], condition: &[f32], next: &mut [f32], head: &mut [f32], n: usize, advance: usize) {
         let [conv_pre, conv_post, mixin_pre, mixin_post, act_pre, act_post, l1_post, h1_post] = &mut self.films;
+        let (channels, zs, b, conditions) = (self.channels, self.z_size, self.bottleneck, condition.len() / BLOCK);
 
         if let Some(f) = conv_pre {
             self.conv_in.copy_from_slice(input);
-            f.apply(&mut self.conv_in, condition);
-            self.conv.process(&self.conv_in, &mut self.z);
+            f.apply(&mut self.conv_in, channels, condition, n);
+            self.conv.process(&self.conv_in, &mut self.z, n, advance);
         } else {
-            self.conv.process(input, &mut self.z);
+            self.conv.process(input, &mut self.z, n, advance);
         }
         if let Some(f) = conv_post {
-            f.apply(&mut self.z, condition);
+            f.apply(&mut self.z, zs, condition, n);
         }
 
         if let Some(f) = mixin_pre {
             self.cond.copy_from_slice(condition);
-            f.apply(&mut self.cond, condition);
-            self.mixin.process(&self.cond, &mut self.mix);
+            f.apply(&mut self.cond, conditions, condition, n);
+            self.mixin.process(&self.cond, &mut self.mix, n);
         } else {
-            self.mixin.process(condition, &mut self.mix);
+            self.mixin.process(condition, &mut self.mix, n);
         }
         if let Some(f) = mixin_post {
-            f.apply(&mut self.mix, condition);
+            f.apply(&mut self.mix, zs, condition, n);
         }
-        for (z, m) in self.z.iter_mut().zip(&self.mix) {
-            *z += m;
+        for c in 0..zs {
+            let rows = c * BLOCK..c * BLOCK + n;
+            for (z, m) in self.z[rows.clone()].iter_mut().zip(&self.mix[rows]) {
+                *z += m;
+            }
         }
         if let Some(f) = act_pre {
-            f.apply(&mut self.z, condition);
+            f.apply(&mut self.z, zs, condition, n);
         }
 
-        let b = self.bottleneck;
         match self.gating {
-            Gating::None => self.activation.apply(&mut self.z),
+            Gating::None => self.activation.apply_block(&mut self.z, b, n),
             Gating::Gated => {
                 for c in 0..b {
-                    self.z[c] = self.activation.one(self.z[c], c) * self.secondary.one(self.z[b + c], c);
+                    let (top, bottom) = self.z.split_at_mut((b + c) * BLOCK);
+                    let (top, bottom) = (&mut top[c * BLOCK..c * BLOCK + n], &mut bottom[..n]);
+                    self.activation.apply_row(top, c);
+                    self.secondary.apply_row(bottom, c);
+                    for (t, s) in top.iter_mut().zip(bottom.iter()) {
+                        *t *= s;
+                    }
                 }
             }
             Gating::Blended => {
                 for c in 0..b {
-                    let pre = self.z[c];
-                    let alpha = self.secondary.one(self.z[b + c], c);
-                    self.z[c] = alpha * self.activation.one(pre, c) + (1.0 - alpha) * pre;
+                    let (top, bottom) = self.z.split_at_mut((b + c) * BLOCK);
+                    let (top, alpha) = (&mut top[c * BLOCK..c * BLOCK + n], &mut bottom[..n]);
+                    let pre = &mut self.pre[..n];
+                    pre.copy_from_slice(top);
+                    self.activation.apply_row(top, c);
+                    self.secondary.apply_row(alpha, c);
+                    for ((t, a), p) in top.iter_mut().zip(alpha.iter()).zip(pre.iter()) {
+                        *t = a * *t + (1.0 - a) * p;
+                    }
                 }
             }
         }
-        let activated = &mut self.z[..b];
         if let Some(f) = act_post {
-            f.apply(activated, condition);
+            f.apply(&mut self.z, b, condition, n);
         }
+        let activated = &self.z[..b * BLOCK];
 
         match &self.layer1x1 {
             Some(l) => {
-                l.process(activated, &mut self.out1x1);
+                l.process(activated, &mut self.out1x1, n);
                 if let Some(f) = l1_post {
-                    f.apply(&mut self.out1x1, condition);
+                    f.apply(&mut self.out1x1, channels, condition, n);
                 }
-                for ((n, x), l) in next.iter_mut().zip(input).zip(&self.out1x1) {
-                    *n = x + l;
+                for c in 0..channels {
+                    let rows = c * BLOCK..c * BLOCK + n;
+                    for ((o, x), l) in next[rows.clone()].iter_mut().zip(&input[rows.clone()]).zip(&self.out1x1[rows]) {
+                        *o = x + l;
+                    }
                 }
             }
             None => next.copy_from_slice(input),
         }
 
-        match &self.head1x1 {
+        let (added, rows) = match &self.head1x1 {
             Some(h) => {
-                h.process(activated, &mut self.head);
+                h.process(activated, &mut self.head, n);
                 if let Some(f) = h1_post {
-                    f.apply(&mut self.head, condition);
+                    f.apply(&mut self.head, self.head_size, condition, n);
                 }
-                for (acc, v) in head.iter_mut().zip(&self.head) {
-                    *acc += v;
-                }
+                (&self.head[..], self.head_size)
             }
-            None => {
-                for (acc, v) in head.iter_mut().zip(activated.iter()) {
-                    *acc += v;
-                }
+            None => (activated, b),
+        };
+        for c in 0..rows {
+            let r = c * BLOCK..c * BLOCK + n;
+            for (acc, v) in head[r.clone()].iter_mut().zip(&added[r]) {
+                *acc += v;
             }
         }
     }
@@ -370,10 +397,10 @@ impl LayerArray {
             rechannel,
             layers,
             head_rechannel,
-            residual: vec![0.0; c.channels],
-            outputs: vec![0.0; c.channels],
-            head_inputs: vec![0.0; c.head_output()],
-            head_outputs: vec![0.0; c.head_size],
+            residual: vec![0.0; c.channels * BLOCK],
+            outputs: vec![0.0; c.channels * BLOCK],
+            head_inputs: vec![0.0; c.head_output() * BLOCK],
+            head_outputs: vec![0.0; c.head_size * BLOCK],
         })
     }
 
@@ -381,19 +408,20 @@ impl LayerArray {
         self.layers.iter().map(|l| l.conv.receptive_field()).sum::<usize>() + self.head_rechannel.receptive_field()
     }
 
-    /// One frame. `head_in` is the previous array's head output, or zero for the first array.
+    /// `n` frames, `advance` of them real. `head_in` is the previous array's head output, or
+    /// zero for the first array.
     #[inline]
-    fn process(&mut self, input: &[f32], condition: &[f32], head_in: Option<&[f32]>) {
+    fn process(&mut self, input: &[f32], condition: &[f32], head_in: Option<&[f32]>, n: usize, advance: usize) {
         match head_in {
             Some(h) => self.head_inputs.copy_from_slice(h),
             None => self.head_inputs.fill(0.0),
         }
-        self.rechannel.process(input, &mut self.outputs);
+        self.rechannel.process(input, &mut self.outputs, n);
         for layer in &mut self.layers {
             std::mem::swap(&mut self.residual, &mut self.outputs);
-            layer.process(&self.residual, condition, &mut self.outputs, &mut self.head_inputs);
+            layer.process(&self.residual, condition, &mut self.outputs, &mut self.head_inputs, n, advance);
         }
-        self.head_rechannel.process(&self.head_inputs, &mut self.head_outputs);
+        self.head_rechannel.process(&self.head_inputs, &mut self.head_outputs, n, advance);
     }
 }
 
@@ -411,6 +439,8 @@ pub struct WaveNet {
     post_head: Option<PostHead>,
     head_scale: f32,
     prewarm: usize,
+    /// The input, as the block every layer is conditioned on.
+    condition: Vec<f32>,
 }
 
 impl WaveNet {
@@ -464,11 +494,11 @@ impl WaveNet {
                 let activation = Activation::from_json(h.get("activation").unwrap_or(&Value::Null))?;
                 let mut inputs = configs.last().map_or(1, |c| c.head_size);
                 let mut convs = Vec::new();
-                let mut buffers = vec![vec![0.0; inputs]];
+                let mut buffers = vec![vec![0.0; inputs * BLOCK]];
                 for (i, &k) in kernels.iter().enumerate() {
                     let outputs = if i + 1 == kernels.len() { out } else { channels };
                     convs.push(Conv1D::read(&mut w, inputs, outputs, k, 1, true, 1)?);
-                    buffers.push(vec![0.0; outputs]);
+                    buffers.push(vec![0.0; outputs * BLOCK]);
                     inputs = outputs;
                 }
                 Some(PostHead { convs, activation, buffers })
@@ -482,7 +512,7 @@ impl WaveNet {
         if let Some(h) = &post_head {
             prewarm += h.convs.iter().map(Conv1D::receptive_field).sum::<usize>();
         }
-        Ok(Self { arrays, post_head, head_scale, prewarm })
+        Ok(Self { arrays, post_head, head_scale, prewarm, condition: vec![0.0; BLOCK] })
     }
 
     /// How many samples of silence settle the network after it's built.
@@ -490,33 +520,48 @@ impl WaveNet {
         self.prewarm
     }
 
-    #[inline]
+    /// Replaces each sample of `io` with the model's output for it.
+    pub fn process_block(&mut self, io: &mut [f32]) {
+        for chunk in io.chunks_mut(BLOCK) {
+            let advance = chunk.len();
+            let n = padded(advance);
+            self.condition[..advance].copy_from_slice(chunk);
+            for i in 0..self.arrays.len() {
+                let (done, rest) = self.arrays.split_at_mut(i);
+                let array = &mut rest[0];
+                match done.last() {
+                    None => array.process(&self.condition, &self.condition, None, n, advance),
+                    Some(prev) => array.process(&prev.outputs, &self.condition, Some(&prev.head_outputs), n, advance),
+                }
+            }
+            let last = &self.arrays[self.arrays.len() - 1].head_outputs;
+            match &mut self.post_head {
+                None => {
+                    for (y, v) in chunk.iter_mut().zip(last) {
+                        *y = self.head_scale * v;
+                    }
+                }
+                Some(h) => {
+                    for (b, v) in h.buffers[0].iter_mut().zip(last) {
+                        *b = self.head_scale * v;
+                    }
+                    for i in 0..h.convs.len() {
+                        let (before, after) = h.buffers.split_at_mut(i + 1);
+                        let input = &mut before[i];
+                        h.activation.apply_block(input, h.convs[i].inputs, n);
+                        h.convs[i].process(input, &mut after[0], n, advance);
+                    }
+                    chunk.copy_from_slice(&h.buffers[h.buffers.len() - 1][..advance]);
+                }
+            }
+        }
+    }
+
+    /// One sample. Slow: for tests.
     pub fn process(&mut self, x: f32) -> f32 {
-        let condition = [x];
-        for i in 0..self.arrays.len() {
-            let (done, rest) = self.arrays.split_at_mut(i);
-            let array = &mut rest[0];
-            match done.last() {
-                None => array.process(&condition, &condition, None),
-                Some(prev) => array.process(&prev.outputs, &condition, Some(&prev.head_outputs)),
-            }
-        }
-        let last = &self.arrays[self.arrays.len() - 1].head_outputs;
-        match &mut self.post_head {
-            None => self.head_scale * last[0],
-            Some(h) => {
-                for (b, v) in h.buffers[0].iter_mut().zip(last) {
-                    *b = self.head_scale * v;
-                }
-                for i in 0..h.convs.len() {
-                    let (before, after) = h.buffers.split_at_mut(i + 1);
-                    let input = &mut before[i];
-                    h.activation.apply(input);
-                    h.convs[i].process(input, &mut after[0]);
-                }
-                h.buffers[h.buffers.len() - 1][0]
-            }
-        }
+        let mut io = [x];
+        self.process_block(&mut io);
+        io[0]
     }
 
     /// Goes back to another copy's state (the prewarmed one) without allocating.

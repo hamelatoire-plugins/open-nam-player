@@ -1,5 +1,5 @@
-//! The building blocks of the networks: 1x1 and dilated convolutions and FiLM, one frame at a
-//! time. Weights are read in NAM Core's order (ADR 0003). Nothing here allocates after it's built.
+//! The building blocks of the networks: 1x1 and dilated convolutions and FiLM, a block of
+//! frames at a time. Weights are read in NAM Core's order (ADR 0003). Nothing here allocates after it's built.
 
 /// Reads a model's flat weight list in order, and says so when it runs out.
 pub struct Weights<'a> {
@@ -31,46 +31,35 @@ impl<'a> Weights<'a> {
     }
 }
 
-/// `y += W x` for a matrix stored input-major: `w[i * outputs + o]`. Laid out so the inner loop
-/// runs over contiguous outputs, which the compiler vectorises.
+/// How many frames the networks process at once. Every buffer holds this many frames of each
+/// channel, one channel after another: frame `t` of channel `c` is at `c * BLOCK + t`.
+pub const BLOCK: usize = 64;
+
+/// The frames the inner loops handle together, kept in registers. A block's frames are rounded
+/// up to a whole number of these: the frames past the end are computed and ignored, which is
+/// cheaper than a separate loop for the remainder. Each frame's arithmetic is independent of
+/// the others', so this doesn't change the ones that count.
+pub const LANES: usize = 32;
+
+/// The frames to compute for `n` frames of a block: `n` rounded up to whole [`LANES`].
 #[inline]
-fn accumulate(w: &[f32], outputs: usize, x: &[f32], y: &mut [f32]) {
-    // The common widths get a version whose length the compiler knows, which it unrolls.
-    match outputs {
-        1 => return accumulate_n::<1>(w, x, y),
-        2 => return accumulate_n::<2>(w, x, y),
-        3 => return accumulate_n::<3>(w, x, y),
-        4 => return accumulate_n::<4>(w, x, y),
-        6 => return accumulate_n::<6>(w, x, y),
-        8 => return accumulate_n::<8>(w, x, y),
-        12 => return accumulate_n::<12>(w, x, y),
-        16 => return accumulate_n::<16>(w, x, y),
-        32 => return accumulate_n::<32>(w, x, y),
-        _ => {}
-    }
-    for (i, &xi) in x.iter().enumerate() {
-        let row = &w[i * outputs..(i + 1) * outputs];
-        for (yo, &wo) in y.iter_mut().zip(row) {
-            *yo += wo * xi;
-        }
+pub fn padded(n: usize) -> usize {
+    n.div_ceil(LANES) * LANES
+}
+
+/// `acc[t] += w * x[t]`, which the compiler turns into vector multiplies and adds.
+#[inline(always)]
+fn mac(acc: &mut [f32; LANES], w: f32, x: &[f32]) {
+    let x: &[f32; LANES] = x[..LANES].try_into().unwrap();
+    for t in 0..LANES {
+        acc[t] += w * x[t];
     }
 }
 
-#[inline]
-fn accumulate_n<const N: usize>(w: &[f32], x: &[f32], y: &mut [f32]) {
-    let (Ok(y), true) = (<&mut [f32; N]>::try_from(y), w.len() >= x.len() * N) else { return };
-    let mut acc = *y;
-    for (row, &xi) in w.as_chunks::<N>().0.iter().zip(x) {
-        for o in 0..N {
-            acc[o] += row[o] * xi;
-        }
-    }
-    *y = acc;
-}
-
-/// Reads a grouped matrix's weights into input-major storage. NAM writes each group's
-/// (out/groups × in/groups) block row by row, with `taps` values per entry, one for each kernel
-/// tap (1 for a 1x1 convolution).
+/// Reads a grouped matrix's weights into output-major storage, `w[(o * taps + k) * inputs + i]`,
+/// so each output's weights are contiguous in the order they're applied. NAM writes each
+/// group's (out/groups × in/groups) block row by row, with `taps` values per entry, one for each
+/// kernel tap (1 for a 1x1 convolution).
 fn read_grouped(
     weights: &mut Weights,
     inputs: usize,
@@ -88,7 +77,7 @@ fn read_grouped(
             for j in 0..in_per {
                 for k in 0..taps {
                     let (o, inp) = (g * out_per + i, g * in_per + j);
-                    w[(k * inputs + inp) * outputs + o] = weights.next()?;
+                    w[(o * taps + k) * inputs + inp] = weights.next()?;
                 }
             }
         }
@@ -112,20 +101,20 @@ impl Dense {
         Ok(Self { inputs, outputs, w, bias })
     }
 
-    /// `y = W x + b`.
+    /// `y = W x + b` for the first `n` frames of a block (`n` a multiple of [`LANES`]).
     #[inline]
-    pub fn process(&self, x: &[f32], y: &mut [f32]) {
-        y.copy_from_slice(&self.bias);
-        accumulate(&self.w, self.outputs, x, y);
-    }
-
-    /// `y += W x + b`.
-    #[inline]
-    pub fn add(&self, x: &[f32], y: &mut [f32]) {
-        for (v, b) in y.iter_mut().zip(&self.bias) {
-            *v += b;
+    pub fn process(&self, x: &[f32], y: &mut [f32], n: usize) {
+        let ni = self.inputs;
+        for o in 0..self.outputs {
+            let w = &self.w[o * ni..(o + 1) * ni];
+            for t in (0..n).step_by(LANES) {
+                let mut acc = [self.bias[o]; LANES];
+                for (i, &wi) in w.iter().enumerate() {
+                    mac(&mut acc, wi, &x[i * BLOCK + t..]);
+                }
+                y[o * BLOCK + t..o * BLOCK + t + LANES].copy_from_slice(&acc);
+            }
         }
-        accumulate(&self.w, self.outputs, x, y);
     }
 }
 
@@ -137,12 +126,15 @@ pub struct Conv1D {
     pub outputs: usize,
     kernel: usize,
     dilation: usize,
-    /// Tap-major, then input-major: `w[(k * inputs + i) * outputs + o]`.
+    /// Output-major, then tap, then input: `w[(o * kernel + k) * inputs + i]`.
     w: Vec<f32>,
     bias: Vec<f32>,
-    /// The last frames of input, a power of two of them so the index wraps with a mask.
+    /// Each input channel's past frames, `capacity` of them, one channel after another. The
+    /// block being processed is written at `pos`, after at least `receptive_field` frames of
+    /// history, so every tap reads a contiguous run. When the next block wouldn't fit, the
+    /// history is moved back to the start, which happens once every many blocks.
     history: Vec<f32>,
-    mask: usize,
+    capacity: usize,
     pos: usize,
 }
 
@@ -161,8 +153,9 @@ impl Conv1D {
         }
         let w = read_grouped(weights, inputs, outputs, groups, kernel)?;
         let bias = if bias { (0..outputs).map(|_| weights.next()).collect::<Result<_, _>>()? } else { vec![0.0; outputs] };
-        let frames = (dilation * (kernel - 1) + 1).next_power_of_two();
-        Ok(Self { inputs, outputs, kernel, dilation, w, bias, history: vec![0.0; frames * inputs], mask: frames - 1, pos: 0 })
+        let field = dilation * (kernel - 1);
+        let capacity = field + BLOCK + field.max(16 * BLOCK);
+        Ok(Self { inputs, outputs, kernel, dilation, w, bias, history: vec![0.0; capacity * inputs], capacity, pos: field })
     }
 
     /// How many frames back it looks.
@@ -170,19 +163,38 @@ impl Conv1D {
         self.dilation * (self.kernel - 1)
     }
 
-    /// Takes one frame of input and writes one frame of output.
+    /// Takes `n` frames of input (`n` up to [`BLOCK`], a multiple of [`LANES`]) and writes `n`
+    /// frames of output. `advance` is how many of them are real: the history moves on by that
+    /// many, so the padding is overwritten by the next block.
     #[inline]
-    pub fn process(&mut self, x: &[f32], y: &mut [f32]) {
-        let n = self.inputs;
-        self.pos = (self.pos + 1) & self.mask;
-        self.history[self.pos * n..(self.pos + 1) * n].copy_from_slice(x);
-        y.copy_from_slice(&self.bias);
-        let tap_size = n * self.outputs;
-        for k in 0..self.kernel {
-            let back = self.dilation * (self.kernel - 1 - k);
-            let frame = self.pos.wrapping_sub(back) & self.mask;
-            accumulate(&self.w[k * tap_size..(k + 1) * tap_size], self.outputs, &self.history[frame * n..(frame + 1) * n], y);
+    pub fn process(&mut self, x: &[f32], y: &mut [f32], n: usize, advance: usize) {
+        let (ni, cap, field) = (self.inputs, self.capacity, self.receptive_field());
+        if self.pos + BLOCK > cap {
+            for i in 0..ni {
+                let base = i * cap;
+                self.history.copy_within(base + self.pos - field..base + self.pos, base);
+            }
+            self.pos = field;
         }
+        let pos = self.pos;
+        for i in 0..ni {
+            self.history[i * cap + pos..i * cap + pos + n].copy_from_slice(&x[i * BLOCK..i * BLOCK + n]);
+        }
+        let (kernel, dilation) = (self.kernel, self.dilation);
+        for o in 0..self.outputs {
+            let w = &self.w[o * kernel * ni..(o + 1) * kernel * ni];
+            for t in (0..n).step_by(LANES) {
+                let mut acc = [self.bias[o]; LANES];
+                for k in 0..kernel {
+                    let start = pos + t - dilation * (kernel - 1 - k);
+                    for i in 0..ni {
+                        mac(&mut acc, w[k * ni + i], &self.history[i * cap + start..]);
+                    }
+                }
+                y[o * BLOCK + t..o * BLOCK + t + LANES].copy_from_slice(&acc);
+            }
+        }
+        self.pos += advance;
     }
 
     /// Copies another copy's history, to go back to a saved state without allocating.
@@ -204,16 +216,26 @@ pub struct Film {
 impl Film {
     pub fn read(weights: &mut Weights, condition: usize, channels: usize, shift: bool, groups: usize) -> Result<Self, String> {
         let outputs = if shift { 2 * channels } else { channels };
-        Ok(Self { dense: Dense::read(weights, condition, outputs, true, groups)?, shift, scratch: vec![0.0; outputs] })
+        Ok(Self { dense: Dense::read(weights, condition, outputs, true, groups)?, shift, scratch: vec![0.0; outputs * BLOCK] })
     }
 
-    /// Modulates `x` in place.
+    /// Modulates the first `channels` channels of `x` in place, for `n` frames.
     #[inline]
-    pub fn apply(&mut self, x: &mut [f32], condition: &[f32]) {
-        self.dense.process(condition, &mut self.scratch);
-        let n = x.len();
-        for (i, v) in x.iter_mut().enumerate() {
-            *v = *v * self.scratch[i] + if self.shift { self.scratch[n + i] } else { 0.0 };
+    pub fn apply(&mut self, x: &mut [f32], channels: usize, condition: &[f32], n: usize) {
+        self.dense.process(condition, &mut self.scratch, n);
+        for c in 0..channels {
+            let row = &mut x[c * BLOCK..c * BLOCK + n];
+            let scale = &self.scratch[c * BLOCK..c * BLOCK + n];
+            if self.shift {
+                let shift = &self.scratch[(channels + c) * BLOCK..(channels + c) * BLOCK + n];
+                for ((v, s), h) in row.iter_mut().zip(scale).zip(shift) {
+                    *v = *v * s + h;
+                }
+            } else {
+                for (v, s) in row.iter_mut().zip(scale) {
+                    *v = *v * s + 0.0;
+                }
+            }
         }
     }
 }
@@ -222,6 +244,17 @@ impl Film {
 mod tests {
     use super::*;
 
+    /// One frame through a 1x1 convolution.
+    fn run_dense(d: &Dense, x: &[f32]) -> Vec<f32> {
+        let mut input = vec![0.0; d.inputs * BLOCK];
+        for (i, v) in x.iter().enumerate() {
+            input[i * BLOCK] = *v;
+        }
+        let mut y = vec![0.0; d.outputs * BLOCK];
+        d.process(&input, &mut y, LANES);
+        (0..d.outputs).map(|o| y[o * BLOCK]).collect()
+    }
+
     #[test]
     fn dense_reads_rows_of_the_matrix() {
         // W = [[1, 2], [3, 4]] (outputs × inputs), bias [10, 20].
@@ -229,8 +262,7 @@ mod tests {
         let mut w = Weights::new(&data);
         let d = Dense::read(&mut w, 2, 2, true, 1).unwrap();
         w.finish().unwrap();
-        let mut y = [0.0; 2];
-        d.process(&[1.0, 1.0], &mut y);
+        let y = run_dense(&d, &[1.0, 1.0]);
         assert_eq!(y, [13.0, 27.0]);
     }
 
@@ -238,8 +270,7 @@ mod tests {
     fn grouped_dense_is_block_diagonal() {
         let data = [2.0, 3.0];
         let d = Dense::read(&mut Weights::new(&data), 2, 2, false, 2).unwrap();
-        let mut y = [0.0; 2];
-        d.process(&[1.0, 1.0], &mut y);
+        let y = run_dense(&d, &[1.0, 1.0]);
         assert_eq!(y, [2.0, 3.0]);
     }
 
@@ -249,11 +280,17 @@ mod tests {
         let data = [1.0, 10.0, 100.0];
         let mut c = Conv1D::read(&mut Weights::new(&data), 1, 1, 3, 2, false, 1).unwrap();
         let mut out = Vec::new();
-        for t in 0..7 {
-            let mut y = [0.0];
-            c.process(&[if t == 0 { 1.0 } else { 0.0 }], &mut y);
+        // One frame at a time, then a block whose taps reach back into the earlier blocks.
+        for t in 0..3 {
+            let mut x = [0.0; BLOCK];
+            x[0] = if t == 0 { 1.0 } else { 0.0 };
+            let mut y = [0.0; BLOCK];
+            c.process(&x, &mut y, LANES, 1);
             out.push(y[0]);
         }
+        let mut y = [0.0; BLOCK];
+        c.process(&[0.0; BLOCK], &mut y, LANES, 4);
+        out.extend_from_slice(&y[..4]);
         assert_eq!(out, [100.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0]);
         assert_eq!(c.receptive_field(), 4);
     }

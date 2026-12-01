@@ -19,6 +19,14 @@ pub struct Resampler {
     /// The kernel's half-width, in input samples.
     half: f64,
     table: Vec<f32>,
+    /// The kernel for each position an output can fall at between two inputs, `taps` values
+    /// each, when there aren't too many positions (two rates with a large common divisor, as
+    /// all the usual ones have). Empty otherwise, and the kernel is interpolated from `table`.
+    phases: Vec<f32>,
+    taps: usize,
+    /// The greatest common divisor of the rates: `next` is always a multiple of it.
+    step: i64,
+    /// The input history, written twice, `size` apart, so any run of it is contiguous.
     history: Vec<f32>,
     mask: usize,
     pos: usize,
@@ -46,7 +54,39 @@ impl Resampler {
             })
             .collect();
         let size = ((2.0 * half).ceil() as usize + 4).next_power_of_two();
-        Self { from: from as i64, to: to as i64, half, table, history: vec![0.0; size], mask: size - 1, pos: 0, next: to as i64 }
+        let step = gcd(from as i64, to as i64);
+        let mut r = Self {
+            from: from as i64,
+            to: to as i64,
+            half,
+            table,
+            phases: Vec::new(),
+            taps: 0,
+            step,
+            history: vec![0.0; 2 * size],
+            mask: size - 1,
+            pos: 0,
+            next: to as i64,
+        };
+        // Tap j of a phase weighs the input j samples after the one at or before the output.
+        let (first, last) = (r.first_tap(), half.ceil() as i64);
+        let taps = (last - first + 1) as usize;
+        let count = (to as i64 / step) as usize;
+        if count * taps <= 1 << 20 {
+            r.phases = (0..count)
+                .flat_map(|p| {
+                    let f = (p as i64 * step) as f64 / to as f64;
+                    let r = &r;
+                    (first..=last).map(move |j| r.kernel(f - j as f64))
+                })
+                .collect();
+            r.taps = taps;
+        }
+        r
+    }
+
+    fn first_tap(&self) -> i64 {
+        -(self.half.floor() as i64)
     }
 
     /// How long after an input sample arrives the outputs around it are all out, in input samples.
@@ -63,6 +103,9 @@ impl Resampler {
 
     #[inline]
     fn kernel(&self, d: f64) -> f32 {
+        if d.abs() >= self.half {
+            return 0.0;
+        }
         let x = d.abs() * RESOLUTION as f64;
         let i = x as usize;
         if i + 1 >= self.table.len() {
@@ -76,9 +119,24 @@ impl Resampler {
     #[inline]
     pub fn push(&mut self, x: f32, mut emit: impl FnMut(f32)) {
         self.pos = (self.pos + 1) & self.mask;
+        let size = self.mask + 1;
         self.history[self.pos] = x;
+        self.history[self.pos + size] = x;
         self.next -= self.to;
         let ready = -((self.half * self.to as f64).ceil() as i64);
+        if self.taps > 0 {
+            let first = self.first_tap();
+            while self.next <= ready {
+                // The output falls `phase` steps after input `whole` (counting back from 0, the
+                // newest), and every tap is at or before the newest input.
+                let (whole, phase) = (self.next.div_euclid(self.to), self.next.rem_euclid(self.to) / self.step);
+                let start = (self.pos as i64 + whole + first) as usize & self.mask;
+                let kernel = &self.phases[phase as usize * self.taps..(phase as usize + 1) * self.taps];
+                emit(dot(&self.history[start..start + self.taps], kernel));
+                self.next += self.from;
+            }
+            return;
+        }
         while self.next <= ready {
             let t = self.next as f64 / self.to as f64;
             let first = (t - self.half).ceil() as i64;
@@ -92,6 +150,28 @@ impl Resampler {
             self.next += self.from;
         }
     }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// A dot product in eight running sums, which the compiler vectorises.
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0.0f32; 8];
+    let (a8, a_rest) = a.as_chunks::<8>();
+    let (b8, b_rest) = b.as_chunks::<8>();
+    for (x, y) in a8.iter().zip(b8) {
+        for k in 0..8 {
+            sums[k] += x[k] * y[k];
+        }
+    }
+    let mut sum = sums.iter().sum::<f32>();
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        sum += x * y;
+    }
+    sum
 }
 
 /// A queue of samples, sized when it's built.
@@ -141,7 +221,16 @@ pub struct RateBridge {
     down: Resampler,
     queue: Fifo,
     latency: usize,
+    /// The samples at the inner rate for one chunk of session samples.
+    inner: Vec<f32>,
+    /// Session samples per chunk: as many as give at most [`MAX_CHUNK`] inner samples, so a
+    /// process that works in blocks of that size gets full ones.
+    chunk: usize,
 }
+
+/// The most samples at either rate [`RateBridge::process_block`] handles in one go: a block of
+/// the networks.
+pub const MAX_CHUNK: usize = crate::nam::layers::BLOCK;
 
 impl RateBridge {
     pub fn new(outer: u32, inner: u32) -> Self {
@@ -151,7 +240,11 @@ impl RateBridge {
         // and the longest wait for the next inner sample, by which each output can be late.
         let wait = (outer as f64 / inner as f64).ceil() as usize + 2;
         let latency = (up.delay().ceil() + (down.delay() * outer as f64 / inner as f64).ceil()) as usize + wait;
-        let mut bridge = Self { up, down, queue: Fifo::new(latency + 2 * wait + 8), latency };
+        // A chunk's outputs all arrive before any of them leave.
+        let queue = Fifo::new(latency + 2 * wait + 8 + MAX_CHUNK);
+        let chunk = (((MAX_CHUNK - 2) as f64 * outer as f64 / inner as f64) as usize).clamp(1, MAX_CHUNK);
+        let inner_len = (chunk as f64 * inner as f64 / outer as f64).ceil() as usize + 4;
+        let mut bridge = Self { up, down, queue, latency, inner: vec![0.0; inner_len], chunk };
         bridge.reset();
         bridge
     }
@@ -166,6 +259,32 @@ impl RateBridge {
         self.queue.clear();
         for _ in 0..self.latency {
             self.queue.push(0.0);
+        }
+    }
+
+    /// Runs `input` through `process` at the inner rate, a chunk at a time, into `output`.
+    /// `process` replaces each sample of its slice with its output. The same samples come out as
+    /// from [`process`](Self::process) one at a time.
+    pub fn process_block(&mut self, input: &[f32], output: &mut [f32], mut process: impl FnMut(&mut [f32])) {
+        let chunk = self.chunk;
+        for (input, output) in input.chunks(chunk).zip(output.chunks_mut(chunk)) {
+            let Self { up, down, queue, inner, .. } = self;
+            let mut count = 0;
+            for &x in input {
+                up.push(x, |v| {
+                    if count < inner.len() {
+                        inner[count] = v;
+                        count += 1;
+                    }
+                });
+            }
+            process(&mut inner[..count]);
+            for &y in &inner[..count] {
+                down.push(y, |out| queue.push(out));
+            }
+            for y in output.iter_mut() {
+                *y = queue.pop();
+            }
         }
     }
 
@@ -202,13 +321,35 @@ mod tests {
 
     #[test]
     fn round_trip_returns_the_signal_delayed_by_the_latency() {
-        for (outer, inner) in [(44_100u32, 48_000u32), (96_000, 48_000), (48_000, 44_100), (192_000, 44_100), (22_050, 48_000)] {
+        // The last pair has too many phases to precompute, so it interpolates the kernel.
+        for (outer, inner) in [(44_100u32, 48_000u32), (96_000, 48_000), (48_000, 44_100), (192_000, 44_100), (22_050, 48_000), (44_100, 47_999)] {
             let x = sine(1000.0, outer as f32, outer as usize / 2);
             let mut bridge = RateBridge::new(outer, inner);
             let y: Vec<f32> = x.iter().map(|&v| bridge.process(v, |s| s)).collect();
             let l = bridge.latency();
             let worst = (l + 2000..x.len()).map(|i| (y[i] - x[i - l]).abs()).fold(0.0f32, f32::max);
             assert!(worst < 2e-3, "{outer}->{inner}: error {worst}, latency {l}");
+        }
+    }
+
+    #[test]
+    fn blocks_give_the_same_samples_as_one_at_a_time() {
+        for (outer, inner) in [(44_100u32, 48_000u32), (96_000, 48_000), (22_050, 48_000), (192_000, 44_100)] {
+            let x = sine(440.0, outer as f32, 5000);
+            let mut one = RateBridge::new(outer, inner);
+            let expected: Vec<f32> = x.iter().map(|&v| one.process(v, |s| s.tanh())).collect();
+            let mut blocks = RateBridge::new(outer, inner);
+            let mut y = vec![0.0; x.len()];
+            let mut start = 0;
+            for (i, len) in [1usize, 64, 13, 200, 512, 7].iter().cycle().enumerate() {
+                if start >= x.len() || i > 1000 {
+                    break;
+                }
+                let end = (start + len).min(x.len());
+                blocks.process_block(&x[start..end], &mut y[start..end], |io| io.iter_mut().for_each(|v| *v = v.tanh()));
+                start = end;
+            }
+            assert_eq!(y, expected, "{outer}->{inner}");
         }
     }
 
