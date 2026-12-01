@@ -1,5 +1,6 @@
 //! The activation functions a .nam file can name, with the formulas of NAM Core (ADR 0003).
 
+use super::layers::BLOCK;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +66,8 @@ impl Activation {
     pub fn one(&self, x: f32, channel: usize) -> f32 {
         match self {
             Self::Identity => x,
-            Self::Tanh => x.tanh(),
+            // NAM's plugin switches NAM Core to its fast tanh, so captures sound as they do there.
+            Self::Tanh => fast_tanh(x),
             Self::Fasttanh => fast_tanh(x),
             Self::Hardtanh => x.clamp(-1.0, 1.0),
             Self::ReLU => x.max(0.0),
@@ -87,21 +89,33 @@ impl Activation {
         }
     }
 
-    /// Applies the activation to every channel of one frame.
+    /// Applies the activation to a run of frames of channel `channel`, choosing the formula once
+    /// for the whole run.
     #[inline]
-    pub fn apply(&self, frame: &mut [f32]) {
+    pub fn apply_row(&self, row: &mut [f32], channel: usize) {
         match self {
             Self::Identity => {}
-            Self::LeakyReLU(slope) => {
-                for v in frame {
-                    *v = leaky_relu(*v, *slope);
-                }
+            Self::Tanh | Self::Fasttanh => row.iter_mut().for_each(|v| *v = fast_tanh(*v)),
+            Self::Hardtanh => row.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0)),
+            Self::ReLU => row.iter_mut().for_each(|v| *v = v.max(0.0)),
+            Self::LeakyReLU(slope) => row.iter_mut().for_each(|v| *v = leaky_relu(*v, *slope)),
+            Self::PReLU(slopes) => {
+                let slope = slopes[channel % slopes.len()];
+                row.iter_mut().for_each(|v| *v = leaky_relu(*v, slope));
             }
-            _ => {
-                for (c, v) in frame.iter_mut().enumerate() {
-                    *v = self.one(*v, c);
-                }
-            }
+            Self::Sigmoid => row.iter_mut().for_each(|v| *v = sigmoid(*v)),
+            _ => row.iter_mut().for_each(|v| *v = self.one(*v, channel)),
+        }
+    }
+
+    /// Applies the activation to the first `channels` channels of a block, `n` frames of each.
+    #[inline]
+    pub fn apply_block(&self, block: &mut [f32], channels: usize, n: usize) {
+        if *self == Self::Identity {
+            return;
+        }
+        for c in 0..channels {
+            self.apply_row(&mut block[c * BLOCK..c * BLOCK + n], c);
         }
     }
 }
@@ -118,6 +132,12 @@ fn leaky_relu(x: f32, slope: f32) -> f32 {
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// NAM Core's sigmoid from [`fast_tanh`], which its LSTM uses when fast tanh is on.
+#[inline]
+pub fn fast_sigmoid(x: f32) -> f32 {
+    0.5 * (fast_tanh(x * 0.5) + 1.0)
 }
 
 /// NAM Core's rational approximation of tanh.

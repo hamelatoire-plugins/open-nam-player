@@ -64,13 +64,26 @@ impl ModelEngine {
         }
     }
 
-    #[inline]
-    pub fn process(&mut self, x: f32) -> f32 {
-        let Some(model) = &mut self.model else { return x };
+    /// Runs `input` through the model into `output`, at the model's rate.
+    pub fn process_block(&mut self, input: &[f32], output: &mut [f32]) {
+        let Some(model) = &mut self.model else {
+            output.copy_from_slice(input);
+            return;
+        };
         match &mut self.bridge {
-            Some(bridge) => bridge.process(x, |v| model.process(v)),
-            None => model.process(x),
+            Some(bridge) => bridge.process_block(input, output, |io| model.process_block(io)),
+            None => {
+                output.copy_from_slice(input);
+                model.process_block(output);
+            }
         }
+    }
+
+    /// One sample, for tests.
+    pub fn process(&mut self, x: f32) -> f32 {
+        let mut y = [0.0];
+        self.process_block(&[x], &mut y);
+        y[0]
     }
 }
 

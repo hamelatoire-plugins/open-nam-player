@@ -1,7 +1,9 @@
 //! Checks against real .nam files, which aren't in the repository. Run with
 //! `NAM_TEST_MODEL=path/to/model.nam cargo test --release --test real_model -- --ignored --nocapture`.
 //! With `NAM_TEST_REFERENCE=path/to/output.wav`, the output is also compared with that render
-//! of `NAM_TEST_INPUT` (a mono WAV) by NAM Core's `render` tool.
+//! of `NAM_TEST_INPUT` (a mono WAV) by NAM Core's `render` tool. The player uses NAM Core's fast
+//! tanh, as NAM's plugin does, and `render` doesn't: for a model with Tanh activations, add
+//! `nam::activations::Activation::enable_fast_tanh();` at the start of `render`'s `main` first.
 
 use nam_player::nam::{Model, NamFile};
 use serde_json::Value;
@@ -27,9 +29,18 @@ fn test_signal(sr: f32, seconds: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Runs the model as the plugin does: prewarmed, then in blocks.
 fn run(model: &mut Model, input: &[f32]) -> Vec<f32> {
     model.prewarm();
-    input.iter().map(|&x| model.process(x)).collect()
+    run_blocks(model, input)
+}
+
+fn run_blocks(model: &mut Model, input: &[f32]) -> Vec<f32> {
+    let mut io = input.to_vec();
+    for block in io.chunks_mut(64) {
+        model.process_block(block);
+    }
+    io
 }
 
 /// Error-to-signal ratio, the measure NAM trains with.
@@ -67,7 +78,7 @@ fn real_model_runs_and_its_sizes_agree() {
     let mut prewarmed = fresh.model.clone();
     prewarmed.prewarm();
     model.copy_state(&prewarmed);
-    let again: Vec<f32> = input.iter().map(|&x| model.process(x)).collect();
+    let again = run_blocks(&mut model, &input);
     assert_eq!(again, output, "restoring the prewarmed state replays exactly");
 
     // A slimmable file's smaller networks were trained on the same gear, so they should sound
@@ -102,5 +113,29 @@ fn real_model_runs_and_its_sizes_agree() {
         let worst = reference[..n].iter().zip(&ours[..n]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         println!("against NAM Core: ESR {e:.3e}, largest difference {worst:.3e}");
         assert!(e < 1e-6, "ESR {e} against NAM Core");
+    }
+}
+
+/// The CPU the plugin's model engine uses in a 44.1 kHz session, through the rate bridge, in
+/// the host's blocks.
+#[test]
+#[ignore]
+fn real_model_cpu_in_a_session_at_another_rate() {
+    let Some(path) = model_path() else {
+        eprintln!("NAM_TEST_MODEL isn't set; skipping");
+        return;
+    };
+    let file = NamFile::parse(&std::fs::read_to_string(&path).expect("read the model")).expect("load the model");
+    for host in [44_100.0, 48_000.0, 96_000.0] {
+        let mut engine = nam_player::engine::ModelEngine::new(file.model.clone(), file.sample_rate, host, None);
+        let input = test_signal(host, 3.0);
+        let mut output = vec![0.0; input.len()];
+        let start = Instant::now();
+        for (x, y) in input.chunks(256).zip(output.chunks_mut(256)) {
+            engine.process_block(x, y);
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        println!("{host} Hz session: {:.1}% of a core", seconds / 3.0 * 100.0);
+        assert!(output.iter().all(|v| v.is_finite()));
     }
 }

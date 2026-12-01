@@ -1,6 +1,6 @@
 //! The LSTM and Linear architectures, as NAM Core runs them.
 
-use super::activations::sigmoid;
+use super::activations::{fast_sigmoid, fast_tanh};
 use super::layers::Weights;
 use serde_json::Value;
 
@@ -41,8 +41,8 @@ impl Cell {
         }
         for i in 0..h {
             let (ig, fg, gg, og) = (self.ifgo[i], self.ifgo[h + i], self.ifgo[2 * h + i], self.ifgo[3 * h + i]);
-            self.c[i] = sigmoid(fg) * self.c[i] + sigmoid(ig) * gg.tanh();
-            self.xh[n + i] = sigmoid(og) * self.c[i].tanh();
+            self.c[i] = fast_sigmoid(fg) * self.c[i] + fast_sigmoid(ig) * fast_tanh(gg);
+            self.xh[n + i] = fast_sigmoid(og) * fast_tanh(self.c[i]);
         }
     }
 

@@ -20,6 +20,8 @@ use tone::{Biquad, Coefficients, Gate, GATE_MAX_DB, GATE_OFF_DB, TONE_RANGE_DB};
 const CROSSFADE_SECONDS: f32 = 0.03;
 /// How often the tone stack follows its smoothed controls, in samples.
 const TONE_UPDATE: usize = 16;
+/// How many samples the model runs at once: one block of its network.
+const CHUNK: usize = nam::layers::BLOCK;
 /// The high-pass after the model that takes out any DC its biases leave.
 const DC_BLOCK_HZ: f32 = 10.0;
 
@@ -365,64 +367,78 @@ impl Plugin for NamPlayer {
         let cab_step = 1.0 / self.fade_len as f32;
         let (mut input_peak, mut output_peak) = (0.0f32, 0.0f32);
 
-        for (i, mut frame) in buffer.iter_samples().enumerate() {
-            if i % TONE_UPDATE == 0 {
-                self.update_tone(TONE_UPDATE as u32);
+        let channels = buffer.channels().min(MAX_CHANNELS);
+        let samples = buffer.samples();
+        let io = buffer.as_slice();
+        // The model runs a chunk at a time, which is much faster than one sample at a time: the
+        // input of a chunk first, then the model, then everything after it, sample by sample.
+        let (mut xs, mut ys, mut olds) = ([0.0f32; CHUNK], [0.0f32; CHUNK], [0.0f32; CHUNK]);
+        let mut start = 0;
+        while channels > 0 && start < samples {
+            let n = (samples - start).min(CHUNK);
+            for (t, x) in xs[..n].iter_mut().enumerate() {
+                let input_gain = self.params.input.smoothed.next();
+                // The model is mono: it plays the channels' average.
+                let mut v = 0.0;
+                for channel in io.iter().take(channels) {
+                    v += channel[start + t];
+                }
+                v = v / channels as f32 * input_gain;
+                input_peak = input_peak.max(v.abs());
+                *x = v * self.gate.gain(v, self.params.gate.value());
             }
-            let input_gain = self.params.input.smoothed.next();
-            let output_gain = self.params.output.smoothed.next();
-            let channels = frame.len().min(MAX_CHANNELS);
-            if channels == 0 {
-                continue;
-            }
-            // The model is mono: it plays the channels' average.
-            let mut x = 0.0;
-            for c in 0..channels {
-                x += frame.get_mut(c).map_or(0.0, |s| *s);
-            }
-            x = x / channels as f32 * input_gain;
-            input_peak = input_peak.max(x.abs());
-            x *= self.gate.gain(x, self.params.gate.value());
 
             // The model, crossfading from the one it replaced.
-            let level = |m: &ModelEngine| if normalize && !m.is_empty() { m.normalize_gain } else { 1.0 };
-            let mut y = model.process(x) * level(&model);
-            if self.model.fading.is_some() {
-                let share = self.model.fade(&self.loader.models, self.fade_len);
-                if let Some(old) = self.model.fading.as_mut() {
-                    let o = old.process(x) * level(old);
-                    y = o + (y - o) * share;
-                }
-            }
-            y = self.dc.process(&self.dc_coefficients, y);
-            for (f, c) in self.tone.iter_mut().zip(&self.tone_coefficients) {
-                y = f.process(c, y);
+            model.process_block(&xs[..n], &mut ys[..n]);
+            let fading = self.model.fading.is_some();
+            if let Some(old) = self.model.fading.as_mut() {
+                old.process_block(&xs[..n], &mut olds[..n]);
             }
 
-            // The cabinet, crossfading from the one it replaced and following the Cab switch.
-            let mut cabbed = [y; MAX_CHANNELS];
-            let share = if self.cab.fading.is_some() { self.cab.fade(&self.loader.cabs, self.fade_len) } else { 1.0 };
-            let stereo = cab.is_stereo() || self.cab.fading.as_ref().is_some_and(|o| o.is_stereo());
-            for (c, out) in cabbed.iter_mut().enumerate().take(if stereo { channels } else { 1 }) {
-                let mut v = cab.process(c, y);
-                if let Some(old) = self.cab.fading.as_mut() {
-                    let o = old.process(c, y);
-                    v = o + (v - o) * share;
+            for t in 0..n {
+                let i = start + t;
+                if i % TONE_UPDATE == 0 {
+                    self.update_tone(TONE_UPDATE as u32);
                 }
-                *out = v;
-            }
-            if !stereo {
-                cabbed[1] = cabbed[0];
-            }
-            self.cab_mix += (cab_target - self.cab_mix).clamp(-cab_step, cab_step);
+                let output_gain = self.params.output.smoothed.next();
+                let level = |m: &ModelEngine| if normalize && !m.is_empty() { m.normalize_gain } else { 1.0 };
+                let mut y = ys[t] * level(&model);
+                if fading && self.model.fading.is_some() {
+                    let share = self.model.fade(&self.loader.models, self.fade_len);
+                    if let Some(old) = self.model.fading.as_ref() {
+                        let o = olds[t] * level(old);
+                        y = o + (y - o) * share;
+                    }
+                }
+                y = self.dc.process(&self.dc_coefficients, y);
+                for (f, c) in self.tone.iter_mut().zip(&self.tone_coefficients) {
+                    y = f.process(c, y);
+                }
 
-            for (c, cabbed) in cabbed.iter().enumerate().take(channels) {
-                let v = (y + (cabbed - y) * self.cab_mix) * output_gain;
-                output_peak = output_peak.max(v.abs());
-                if let Some(s) = frame.get_mut(c) {
-                    *s = v;
+                // The cabinet, crossfading from the one it replaced and following the Cab switch.
+                let mut cabbed = [y; MAX_CHANNELS];
+                let share = if self.cab.fading.is_some() { self.cab.fade(&self.loader.cabs, self.fade_len) } else { 1.0 };
+                let stereo = cab.is_stereo() || self.cab.fading.as_ref().is_some_and(|o| o.is_stereo());
+                for (c, out) in cabbed.iter_mut().enumerate().take(if stereo { channels } else { 1 }) {
+                    let mut v = cab.process(c, y);
+                    if let Some(old) = self.cab.fading.as_mut() {
+                        let o = old.process(c, y);
+                        v = o + (v - o) * share;
+                    }
+                    *out = v;
+                }
+                if !stereo {
+                    cabbed[1] = cabbed[0];
+                }
+                self.cab_mix += (cab_target - self.cab_mix).clamp(-cab_step, cab_step);
+
+                for (c, cabbed) in cabbed.iter().enumerate().take(channels) {
+                    let v = (y + (cabbed - y) * self.cab_mix) * output_gain;
+                    output_peak = output_peak.max(v.abs());
+                    io[c][i] = v;
                 }
             }
+            start += n;
         }
 
         self.model.current = Some(model);
@@ -492,10 +508,17 @@ mod tests {
         let mut sum = 0.0;
 
         nice_assert_no_alloc::assert_no_alloc(|| {
-            for i in 0..10_000 {
-                let x = (i as f32 * 0.03).sin() * 0.3;
-                let y = biquad.process(&c, model.process(x * gate.gain(x, -60.0)));
-                sum += cab.process(0, y) + cab.process(1, y);
+            let (mut xs, mut ys) = ([0.0; 100], [0.0; 100]);
+            for block in 0..100 {
+                for (t, x) in xs.iter_mut().enumerate() {
+                    let v = ((block * 100 + t) as f32 * 0.03).sin() * 0.3;
+                    *x = v * gate.gain(v, -60.0);
+                }
+                model.process_block(&xs, &mut ys);
+                for y in ys {
+                    let y = biquad.process(&c, y);
+                    sum += cab.process(0, y) + cab.process(1, y);
+                }
             }
             let new = models.take().expect("posted");
             let old = std::mem::replace(&mut model, new);

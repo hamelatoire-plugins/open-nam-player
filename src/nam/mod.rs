@@ -22,13 +22,21 @@ pub enum Model {
 }
 
 impl Model {
+    /// Replaces each sample of `io` with the model's output for it.
     #[inline]
-    pub fn process(&mut self, x: f32) -> f32 {
+    pub fn process_block(&mut self, io: &mut [f32]) {
         match self {
-            Self::WaveNet(m) => m.process(x),
-            Self::Lstm(m) => m.process(x),
-            Self::Linear(m) => m.process(x),
+            Self::WaveNet(m) => m.process_block(io),
+            Self::Lstm(m) => io.iter_mut().for_each(|v| *v = m.process(*v)),
+            Self::Linear(m) => io.iter_mut().for_each(|v| *v = m.process(*v)),
         }
+    }
+
+    /// One sample. A WaveNet runs far faster in blocks, through [`process_block`](Self::process_block).
+    pub fn process(&mut self, x: f32) -> f32 {
+        let mut io = [x];
+        self.process_block(&mut io);
+        io[0]
     }
 
     pub fn prewarm_samples(&self) -> usize {
@@ -41,8 +49,12 @@ impl Model {
 
     /// Runs silence through the network so it starts from its resting state, not from zeros.
     pub fn prewarm(&mut self) {
-        for _ in 0..self.prewarm_samples() {
-            self.process(0.0);
+        let mut left = self.prewarm_samples();
+        while left > 0 {
+            let mut silence = [0.0; layers::BLOCK];
+            let n = left.min(layers::BLOCK);
+            self.process_block(&mut silence[..n]);
+            left -= n;
         }
     }
 
