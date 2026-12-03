@@ -1,6 +1,7 @@
 use crate::ir::response_frequency;
 use crate::loader::{CabStatus, Loader, ModelStatus};
 use crate::tone::{Coefficients, GATE_OFF_DB};
+use crate::tuner::{nearest_note, note_name};
 use crate::{Meters, NamPlayer, NamPlayerParams, Task};
 use egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use nice_plug::{context::gui::GuiContext, editor::dpi::LogicalSize, prelude::*};
@@ -26,8 +27,8 @@ const WARM: Color32 = Color32::from_rgb(236, 96, 80);
 const GOOD: Color32 = Color32::from_rgb(110, 200, 120);
 const DIM: Color32 = Color32::from_gray(84);
 
-const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 560.0);
-const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(820.0, 520.0);
+const WINDOW_SIZE: LogicalSize<f32> = LogicalSize::new(900.0, 620.0);
+const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(820.0, 580.0);
 
 pub type Editor = EguiEditor<NamPlayerEditor>;
 
@@ -190,6 +191,7 @@ impl NiceEguiApp for NamPlayerEditor {
 
     fn editor_closed(&mut self) {
         self.gui = None;
+        self.meters.tuner_shown.store(false, Ordering::Relaxed);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut nice_plug_egui::Frame) {
@@ -198,6 +200,9 @@ impl NiceEguiApp for NamPlayerEditor {
         };
         let setter = &gui.param_setter();
         ui.ctx().request_repaint();
+        // The audio thread listens to the input for the tuner only while this is set.
+        self.meters.tuner_shown.store(true, Ordering::Relaxed);
+        let tuner_hz = self.meters.tuner.load(Ordering::Relaxed);
         // Free the engines the audio thread last replaced.
         self.loader.collect();
         if let Some((kind, path)) = self.picked.lock().ok().and_then(|mut p| p.take()) {
@@ -232,9 +237,10 @@ impl NiceEguiApp for NamPlayerEditor {
                     let bar = 58.0;
                     let model_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), bar));
                     let cab_rect = Rect::from_min_size(Pos2::new(full.left(), model_rect.bottom() + gap), Vec2::new(full.width(), bar));
+                    let tuner_rect = Rect::from_min_size(Pos2::new(full.left(), cab_rect.bottom() + gap), Vec2::new(full.width(), 64.0));
                     let bottom = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - 108.0), full.max);
                     let middle = Rect::from_min_max(
-                        Pos2::new(full.left(), cab_rect.bottom() + gap),
+                        Pos2::new(full.left(), tuner_rect.bottom() + gap),
                         Pos2::new(full.right(), bottom.top() - gap),
                     );
                     let meter_rect = Rect::from_min_max(Pos2::new(middle.right() - 150.0, middle.top()), middle.max);
@@ -244,6 +250,7 @@ impl NiceEguiApp for NamPlayerEditor {
 
                     self.file_bar(ui, setter, model_rect, Kind::Model, &model.name, model.error.as_deref(), &model_details(&model));
                     self.file_bar(ui, setter, cab_rect, Kind::Cab, &cab.name, cab.error.as_deref(), &cab_details(&cab));
+                    tuner_strip(ui, tuner_rect, tuner_hz);
                     tone_curve(ui, curve_rect, &params, &cab, sample_rate);
                     meters(ui, meter_rect, self.shown, gate, params.gate.value() > GATE_OFF_DB);
                     knobs(ui, setter, knobs_rect, &params);
@@ -454,6 +461,51 @@ fn tone_curve(ui: &mut egui::Ui, rect: Rect, params: &NamPlayerParams, cab: &Cab
         painter.add(Shape::convex_polygon(quad, ACCENT.gamma_multiply(0.1), Stroke::NONE));
     }
     painter.add(Shape::line(points, Stroke::new(2.0, ACCENT)));
+}
+
+/// The tuner: the nearest note to the input, how many cents it is off, and a needle from flat
+/// to sharp. `hz` is 0 when no clear note is playing (ADR 0014).
+fn tuner_strip(ui: &mut egui::Ui, rect: Rect, hz: f32) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, PANEL);
+    let mid_y = rect.center().y;
+    let left = rect.left() + 14.0;
+    let track = Rect::from_min_max(Pos2::new(rect.left() + 200.0, mid_y - 1.0), Pos2::new(rect.right() - 24.0, mid_y + 1.0));
+    let x_of = |cents: f32| track.center().x + track.width() / 2.0 * cents.clamp(-50.0, 50.0) / 50.0;
+
+    if hz > 0.0 {
+        let (midi, cents) = nearest_note(hz);
+        let color = if cents.abs() < 5.0 {
+            GOOD
+        } else if cents.abs() < 20.0 {
+            ACCENT
+        } else {
+            WARM
+        };
+        painter.text(Pos2::new(left, mid_y), Align2::LEFT_CENTER, note_name(midi), FontId::proportional(28.0), color);
+        painter.text(Pos2::new(left + 80.0, mid_y - 9.0), Align2::LEFT_CENTER, format!("{cents:+.0} ¢"), FontId::proportional(14.0), TEXT);
+        painter.text(Pos2::new(left + 80.0, mid_y + 10.0), Align2::LEFT_CENTER, format!("{hz:.1} Hz"), FontId::proportional(11.0), LABEL);
+        painter.circle_filled(Pos2::new(x_of(cents), mid_y), 6.0, color);
+    } else {
+        painter.text(Pos2::new(left, mid_y), Align2::LEFT_CENTER, "Play a note", FontId::proportional(15.0), DIM);
+    }
+
+    painter.line_segment([track.left_center(), track.right_center()], Stroke::new(2.0, GRID));
+    for cents in [-50.0f32, -25.0, 0.0, 25.0, 50.0] {
+        let x = x_of(cents);
+        let tick = if cents == 0.0 { TEXT } else { LABEL };
+        painter.line_segment([Pos2::new(x, mid_y - 9.0), Pos2::new(x, mid_y + 9.0)], Stroke::new(1.0, tick));
+        let label = match cents as i32 {
+            -50 => "−50",
+            0 => "0",
+            50 => "+50",
+            _ => "",
+        };
+        if !label.is_empty() {
+            painter.text(Pos2::new(x, rect.bottom() - 6.0), Align2::CENTER_BOTTOM, label, FontId::proportional(10.0), DIM);
+        }
+    }
+    painter.text(Pos2::new(rect.right() - 14.0, rect.top() + 8.0), Align2::RIGHT_TOP, "TUNER", FontId::proportional(11.0), LABEL);
 }
 
 /// Input and output peak meters, and a light for the gate.
