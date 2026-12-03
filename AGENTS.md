@@ -20,14 +20,15 @@ Check changes to the editor in a host or the standalone, since the tests only co
 - `src/tone.rs`: the tone stack, the DC high-pass and the noise gate (ADR 0005).
 - `src/engine.rs`: `ModelEngine`, `CabEngine` and the `Mailbox` that hands them to the audio thread and back (ADR 0006). `src/loader.rs`: reads, caches and builds them and fills the editor's statuses.
 - `src/convolver.rs` and `src/ir.rs`: the cabinet's zero-latency convolution and WAV reading, copied from Open IR Loader (ADR 0008).
-- `src/lib.rs`: parameters, the saved file paths (ADR 0007), the engine swaps and crossfades, latency reporting and `process`. `src/editor.rs`: the window and the file dialogs.
+- `src/lib.rs`: parameters, the saved file paths (ADR 0007), the engine swaps and crossfades, latency reporting and `process`. `src/editor.rs`: the window, the file dialogs and the tuner strip.
+- `src/tuner/`: the tuner's pitch detector (`pitch.rs`), analyzer (`analyzer.rs`) and note names (`mod.rs`), copied from Open Guitar Tuner (ADR 0014). `listen_to_tuner` in `src/lib.rs` feeds it the raw input before the model, and only while the editor shows it.
 
 ## Rules the code depends on
 
 - **Real-time safe `process`:** never allocate, free or lock on the audio thread. Engines are built and prewarmed by the loader and handed over through the mailboxes; the audio thread retires old ones instead of dropping them. Every network buffer is sized when it's built. `assert_process_allocs` fails debug builds that allocate in `process`, and `processing_never_allocates` makes the same check in the tests; keep it passing.
 - **Same weights, same order, same output as NAM Core:** `src/nam/` reads weights in NeuralAmpModelerCore's order and must use every one (`Weights::finish`). When adding a NAM feature, follow NAM Core's code for it and check a real file with `tests/real_model.rs`, against a NAM Core render when possible.
 - **Latency is reported:** the rate bridge's delay goes to the host with `set_latency_samples` in `activate()` and whenever a new model changes it. Anything else that adds delay must be added to it.
-- **Only the loader and the editor lock the statuses and the caches.** The audio thread reads parameters, the mailboxes and writes the meters' atomics, nothing else that's shared.
+- **Only the loader and the editor lock the statuses and the caches.** The audio thread reads parameters, the mailboxes and writes the meters' atomics, nothing else that's shared. The tuner's `Analyzer` is owned by the audio thread and shares only the `tuner` and `tuner_shown` atomics (ADR 0014); it reads the input and never changes the output.
 - **Saved identities are permanent:** hosts save the parameter `#[id]`s, the `model-path` and `ir-path` persisted fields, `CLAP_ID`, `VST3_CLASS_ID`, the AU's manufacturer and subtype codes in `au/CMakeLists.txt` (ADR 0012), the installer's `AppId` (ADR 0011) and the macOS package identifiers (ADR 0013). Renaming one breaks every saved session or install, so add new ones beside the old ones. The family's registry of them is ADR 0008 in hamelatoire-plugins/open-plugins-bundle.
 - **GPL-3.0-or-later:** the project's licence (ADR 0002). A new dependency needs a GPL-compatible licence. Keep NAM Core's MIT notice in the README while `src/nam/` follows its code.
 

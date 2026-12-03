@@ -1,6 +1,6 @@
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditorState;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod convolver;
@@ -11,10 +11,12 @@ pub mod loader;
 pub mod nam;
 pub mod resample;
 pub mod tone;
+pub mod tuner;
 
 use engine::{CabEngine, Mailbox, ModelEngine, MAX_CHANNELS};
 use loader::Loader;
 use tone::{Biquad, Coefficients, Gate, GATE_MAX_DB, GATE_OFF_DB, TONE_RANGE_DB};
+use tuner::Analyzer;
 
 /// How long a new model or IR crossfades with the old one, and Cab fades in and out, in seconds.
 const CROSSFADE_SECONDS: f32 = 0.03;
@@ -121,6 +123,10 @@ pub struct Meters {
     pub output: AtomicF32,
     /// How open the gate is, from 0 to 1.
     pub gate: AtomicF32,
+    /// The tuner's pitch in Hz, or 0 when no clear note is playing (ADR 0014).
+    pub tuner: AtomicF32,
+    /// Set by the editor while it shows the tuner, so the audio thread only listens then.
+    pub tuner_shown: AtomicBool,
 }
 
 impl Meters {
@@ -211,6 +217,10 @@ pub struct NamPlayer {
     tone: [Biquad; 3],
     tone_coefficients: [Coefficients; 3],
     latency: u32,
+    /// The tuner, which reads the input before the model. Replaced in `activate()` for the rate.
+    tuner: Analyzer,
+    /// Whether the tuner heard anything last block, so it can be reset when the editor closes.
+    tuner_listening: bool,
 }
 
 impl Default for NamPlayer {
@@ -232,6 +242,8 @@ impl Default for NamPlayer {
             tone: [Biquad::default(); 3],
             tone_coefficients: [Coefficients::IDENTITY; 3],
             latency: 0,
+            tuner: Analyzer::new(48_000.0),
+            tuner_listening: false,
         }
     }
 }
@@ -249,6 +261,35 @@ impl NamPlayer {
 
     fn model_latency(&self) -> u32 {
         self.model.current.as_ref().map_or(0, |m| m.latency() as u32)
+    }
+
+    /// Reads the input for the tuner, before the model, and leaves the buffer as it is. Runs
+    /// only while the editor shows the tuner (ADR 0014).
+    fn listen_to_tuner(&mut self, buffer: &mut Buffer) {
+        if !self.meters.tuner_shown.load(Ordering::Relaxed) {
+            if self.tuner_listening {
+                self.tuner.reset();
+                self.tuner_listening = false;
+                self.meters.tuner.store(0.0, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.tuner_listening = true;
+        let channels = buffer.channels().min(MAX_CHANNELS);
+        if channels == 0 {
+            return;
+        }
+        let samples = buffer.samples();
+        let io = buffer.as_slice();
+        for i in 0..samples {
+            // The tuner hears the mono sum of the channels, as the model does.
+            let mut v = 0.0;
+            for channel in io.iter().take(channels) {
+                v += channel[i];
+            }
+            self.tuner.push(v / channels as f32);
+        }
+        self.meters.tuner.store(self.tuner.freq().unwrap_or(0.0), Ordering::Relaxed);
     }
 }
 
@@ -310,6 +351,8 @@ impl Plugin for NamPlayer {
         let channels = audio_io_layout.main_output_channels.map_or(2, NonZeroU32::get) as usize;
         self.loader.sample_rate.store(self.sample_rate, Ordering::Relaxed);
         self.loader.bus_channels.store(channels, Ordering::Relaxed);
+        // Not on the audio thread, so the tuner's buffers are made here too.
+        self.tuner = Analyzer::new(self.sample_rate);
         // Not on the audio thread, so build the engines here and start with them: a session
         // that's opening (whose state was restored before this) plays from the first block.
         self.loader.build_model();
@@ -343,6 +386,7 @@ impl Plugin for NamPlayer {
         for f in &mut self.tone {
             f.reset();
         }
+        self.tuner.reset();
     }
 
     fn process(
@@ -351,6 +395,8 @@ impl Plugin for NamPlayer {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        // First, so the tuner hears the input even when no model is loaded yet.
+        self.listen_to_tuner(buffer);
         if self.model.swap(&self.loader.models) {
             let latency = self.model_latency();
             if latency != self.latency {
